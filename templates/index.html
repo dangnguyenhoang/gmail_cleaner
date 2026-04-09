@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gmail Cleaner</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --card: #fff;
+      --border: #dadce0;
+      --text: #202124;
+      --muted: #5f6368;
+      --blue: #1a73e8;
+      --danger: #c5221f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Google Sans", Roboto, system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; font-weight: 500; margin: 0 0 8px; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 24px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+    label { display: block; font-size: 0.85rem; font-weight: 500; margin-bottom: 6px; color: var(--muted); }
+    input[type="text"], input[type="number"], textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.95rem;
+    }
+    textarea { min-height: 72px; resize: vertical; font-family: inherit; }
+    .row { margin-bottom: 16px; }
+    .row:last-child { margin-bottom: 0; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    button {
+      padding: 10px 20px;
+      border-radius: 8px;
+      border: none;
+      font-size: 0.95rem;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button.primary { background: var(--blue); color: #fff; }
+    button.secondary { background: #fff; color: var(--blue); border: 1px solid var(--border); }
+    button.danger { background: var(--danger); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .hint { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+    #queryUsed { font-size: 0.85rem; color: var(--muted); word-break: break-all; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; }
+    tr:hover td { background: #fafafa; }
+    .err { color: var(--danger); padding: 12px; background: #fce8e6; border-radius: 8px; margin-bottom: 12px; }
+    .hidden { display: none; }
+    input[type="checkbox"] { width: auto; margin-right: 8px; }
+    .toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    .status-panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-top: 16px;
+      box-shadow: 0 2px 8px rgba(60,64,67,.12);
+    }
+    .status-panel.status-error {
+      border-color: #f28b82;
+      background: #fce8e6;
+    }
+    .status-panel.status-done {
+      border-color: #81c995;
+      background: #e6f4ea;
+    }
+    .status-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.9rem;
+    }
+    .status-line span:first-child { flex: 1; word-break: break-word; }
+    #statusPct { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 500; }
+    progress {
+      width: 100%;
+      height: 10px;
+      margin-top: 10px;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Gmail Cleaner</h1>
+    <p class="sub">Chạy trên máy bạn (127.0.0.1). Cần đã đăng nhập OAuth ít nhất một lần (file <code>token.json</code>). Sau khi chuyển thùng rác, mở Gmail → <strong>Thùng rác</strong> (hoặc tìm <code>in:trash</code>). Nếu báo thành công nhưng không thấy thư, xem ô trạng thái / lỗi — có thể API từ chối từng thư (id cũ, đã xóa).</p>
+
+    <div class="card">
+      <div class="row">
+        <label for="query">Truy vấn Gmail</label>
+        <textarea id="query">{{ default_query }}</textarea>
+        <p class="hint">Cú pháp giống ô tìm kiếm Gmail (ví dụ <code>in:spam</code>, <code>from:xyz</code>).</p>
+      </div>
+      <div class="row">
+        <label for="url">URL cần kiểm tra (tuỳ chọn)</label>
+        <input type="text" id="url" placeholder="https://example.com/khuyen-mai hoặc chỉ domain.com" autocomplete="off" />
+        <p class="hint">Nếu nhập, chỉ lấy thư <strong>có chứa</strong> chuỗi này (thêm điều kiện AND vào truy vấn). Mỗi thư sẽ được AI chấm điểm rác 1-10 và tự tích chọn nếu >8.</p>
+      </div>
+      <div class="row">
+        <label for="max">Số thư tối đa</label>
+        <input type="number" id="max" value="50" min="1" max="99999" />
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="btnLoad">Tải danh sách</button>
+      </div>
+    </div>
+
+    <div id="msg"></div>
+
+    <div id="statusPanel" class="status-panel hidden" aria-live="polite">
+      <div class="status-line">
+        <span id="statusLabel">—</span>
+        <span id="statusPct">—</span>
+      </div>
+      <progress id="statusBar" max="100" value="0"></progress>
+    </div>
+
+    <div id="queryUsed" class="hidden"></div>
+
+    <div class="card hidden" id="resultCard">
+      <div class="toolbar">
+        <label><input type="checkbox" id="chkAll" /> Chọn tất cả</label>
+        <button type="button" class="secondary" id="btnTrash">Chuyển thùng rác</button>
+        <button type="button" class="danger" id="btnDel">Xóa vĩnh viễn</button>
+      </div>
+      <div style="overflow-x: auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:36px"></th>
+              <th>Từ</th>
+              <th>Tiêu đề</th>
+              <th>200 ký tự đầu</th>
+              <th>Điểm rác</th>
+              <th>Lý do AI</th>
+            </tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let rows = [];
+
+    function showErr(t) {
+      const el = $("msg");
+      el.innerHTML = t ? '<div class="err">' + escapeHtml(t) + "</div>" : "";
+    }
+
+    function escapeHtml(s) {
+      const d = document.createElement("div");
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    function setStatusBar(opts) {
+      const panel = $("statusPanel");
+      const bar = $("statusBar");
+      const lbl = $("statusLabel");
+      const pct = $("statusPct");
+      if (!opts || !opts.visible) {
+        panel.classList.add("hidden");
+        panel.classList.remove("status-error", "status-done");
+        return;
+      }
+      panel.classList.remove("hidden");
+      lbl.textContent = opts.label || "";
+      panel.classList.toggle("status-error", !!opts.error);
+      panel.classList.toggle("status-done", !!opts.done && !opts.error);
+      if (opts.error) {
+        pct.textContent = "Lỗi";
+        bar.classList.add("hidden");
+        return;
+      }
+      bar.classList.remove("hidden");
+      if (opts.percent == null || opts.percent === undefined) {
+        bar.removeAttribute("value");
+        pct.textContent = "Đang chạy…";
+      } else {
+        bar.value = Math.min(100, Math.max(0, opts.percent));
+        bar.max = 100;
+        pct.textContent = opts.percent + "%";
+      }
+    }
+
+    async function pollJob(jobId) {
+      while (true) {
+        const r = await fetch("/api/job/" + encodeURIComponent(jobId));
+        const data = await r.json();
+        if (!data.ok) {
+          setStatusBar({ visible: true, label: data.error || "Lỗi", error: true });
+          return null;
+        }
+        if (data.state === "error") {
+          setStatusBar({ visible: true, label: data.phase || "Lỗi", error: true });
+          showErr(data.error || "Đã xảy ra lỗi.");
+          return null;
+        }
+        setStatusBar({
+          visible: true,
+          label: data.phase || "Đang xử lý…",
+          percent: data.percent,
+          error: false,
+          done: false,
+        });
+        if (data.state === "done") {
+          setStatusBar({
+            visible: true,
+            label: data.phase || "Hoàn thành",
+            percent: 100,
+            error: false,
+            done: true,
+          });
+          return data.result;
+        }
+        await sleep(280);
+      }
+    }
+
+    function fillTableFromMessages(data) {
+      rows = data.messages || [];
+      $("queryUsed").textContent = "Truy vấn đã dùng: " + data.query_used;
+      $("queryUsed").classList.remove("hidden");
+      const tb = $("tbody");
+      tb.innerHTML = "";
+      rows.forEach((m) => {
+        const tr = document.createElement("tr");
+        const checked = m.ai_recommend_delete ? " checked" : "";
+        const score = m.ai_spam_score == null ? "—" : String(m.ai_spam_score);
+        tr.innerHTML =
+          '<td><input type="checkbox" class="pick" data-id="' +
+          escapeHtml(m.id) +
+          '"' + checked + ' /></td>' +
+          "<td>" +
+          escapeHtml(m.from || "") +
+          "</td>" +
+          "<td>" +
+          escapeHtml(m.subject || "") +
+          "</td>" +
+          "<td>" +
+          escapeHtml((m.content_preview || m.snippet || "").slice(0, 200)) +
+          "</td>" +
+          "<td><strong>" + escapeHtml(score) + "</strong></td>" +
+          "<td>" + escapeHtml(m.ai_reason || "") + "</td>";
+        tb.appendChild(tr);
+      });
+      $("resultCard").classList.toggle("hidden", rows.length === 0);
+      $("chkAll").checked = false;
+      if (rows.length === 0) showErr("Không có thư nào khớp.");
+    }
+
+    $("btnLoad").onclick = async () => {
+      showErr("");
+      $("btnLoad").disabled = true;
+      $("btnTrash").disabled = true;
+      $("btnDel").disabled = true;
+      setStatusBar({ visible: true, label: "Đang bắt đầu…", percent: 0, error: false });
+      try {
+        const start = await fetch("/api/list/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: $("query").value,
+            url: $("url").value,
+            max: parseInt($("max").value, 10) || 50,
+          }),
+        });
+        const s = await start.json();
+        if (!s.ok || !s.job_id) {
+          setStatusBar({ visible: true, label: s.error || "Không tạo được tác vụ", error: true });
+          showErr(s.error || "Lỗi");
+          return;
+        }
+        const result = await pollJob(s.job_id);
+        if (!result) return;
+        fillTableFromMessages(result);
+      } catch (e) {
+        setStatusBar({ visible: true, label: String(e), error: true });
+        showErr(String(e));
+      } finally {
+        $("btnLoad").disabled = false;
+        $("btnTrash").disabled = false;
+        $("btnDel").disabled = false;
+      }
+    };
+
+    $("chkAll").onchange = () => {
+      document.querySelectorAll(".pick").forEach((c) => (c.checked = $("chkAll").checked));
+    };
+
+    function showActionSummary(result, permanent) {
+      if (!result || result.success === undefined) return;
+      if (result.failed > 0) {
+        const lines = (result.errors || []).slice(0, 10).join("\n");
+        showErr(
+          "Một số thư không xử lý được (thường do id không còn tồn tại hoặc API từ chối).\n" +
+            "Thành công: " +
+            result.success +
+            " — Lỗi: " +
+            result.failed +
+            (lines ? "\n\n" + lines : "")
+        );
+        setStatusBar({
+          visible: true,
+          label: "Có lỗi: " + result.failed + " thư — chỉ " + result.success + " thư thành công.",
+          percent: null,
+          error: true,
+        });
+      } else {
+        showErr("");
+        const verb = permanent ? "đã xóa vĩnh viễn" : "đã chuyển vào Thùng rác";
+        setStatusBar({
+          visible: true,
+          label:
+            result.success +
+            " thư " +
+            verb +
+            ". Kiểm tra Gmail → Thùng rác (có thể F5).",
+          percent: 100,
+          done: true,
+          error: false,
+        });
+      }
+    }
+
+    async function doDelete(permanent) {
+      const ids = [];
+      document.querySelectorAll(".pick:checked").forEach((c) => ids.push(c.getAttribute("data-id")));
+      if (!ids.length) {
+        alert("Chọn ít nhất một thư.");
+        return;
+      }
+      const msg = permanent
+        ? "Xóa vĩnh viễn " + ids.length + " thư? Không thể hoàn tác đơn giản qua web."
+        : "Chuyển " + ids.length + " thư vào thùng rác?";
+      if (!confirm(msg)) return;
+      showErr("");
+      $("btnTrash").disabled = true;
+      $("btnDel").disabled = true;
+      $("btnLoad").disabled = true;
+      setStatusBar({ visible: true, label: "Chuẩn bị xóa…", percent: 0, error: false });
+      try {
+        const start = await fetch("/api/delete/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids, permanent }),
+        });
+        const s = await start.json();
+        if (!s.ok || !s.job_id) {
+          setStatusBar({ visible: true, label: s.error || "Lỗi", error: true });
+          showErr(s.error || "Lỗi");
+          return;
+        }
+        const result = await pollJob(s.job_id);
+        if (!result) return;
+        showActionSummary(result, permanent);
+        $("btnLoad").click();
+      } catch (e) {
+        setStatusBar({ visible: true, label: String(e), error: true });
+        showErr(String(e));
+      } finally {
+        $("btnTrash").disabled = false;
+        $("btnDel").disabled = false;
+        $("btnLoad").disabled = false;
+      }
+    }
+
+    $("btnTrash").onclick = () => doDelete(false);
+    $("btnDel").onclick = () => doDelete(true);
+  </script>
+</body>
+</html>
