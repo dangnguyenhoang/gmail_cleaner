@@ -5,10 +5,9 @@ Tiến độ tác vụ qua /api/job/<id> (polling).
 
 from __future__ import annotations
 
-import json
+import logging
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -18,19 +17,14 @@ import webbrowser
 from typing import Any
 
 from flask import Flask, jsonify, render_template, request
-
-from gmail_cleaner import (
-    DEFAULT_QUERY,
-    apply_action,
-    build_search_query,
-    get_credentials,
-    list_matching_messages,
-)
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from mail_control import DEFAULT_QUERY, apply_action, build_search_query, list_matching_messages
+from mail_control.gemini_spam import score_spam_with_gemini
+from mail_control.oauth import get_credentials
+
 _service: Any = None
-_gemini_model: Any = None
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 
@@ -180,7 +174,7 @@ def _run_delete_job(jid: str, ids: list[str], permanent: bool) -> None:
 
     try:
         service = get_gmail_service()
-        r = apply_action(service, ids, permanent, progress=on_progress)
+        r = apply_action(service, ids, permanent, progress=on_progress, log_each=False)
         _job_finish_ok(
             jid,
             {
@@ -192,72 +186,6 @@ def _run_delete_job(jid: str, ids: list[str], permanent: bool) -> None:
         )
     except Exception as e:
         _job_finish_err(jid, str(e))
-
-
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    if not text:
-        return None
-    m = re.search(r"\{[\s\S]*\}", text)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def _get_gemini_model() -> tuple[Any | None, str | None]:
-    global _gemini_model
-    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    if not api_key:
-        return None, "Thiếu API key Gemini (set GEMINI_API_KEY hoặc GOOGLE_API_KEY)."
-    if _gemini_model is not None:
-        return _gemini_model, None
-    try:
-        import google.generativeai as genai
-
-        genai.configure(api_key=api_key)
-        _gemini_model = genai.GenerativeModel("gemini-1.5-flash")
-        return _gemini_model, None
-    except Exception as e:
-        return None, f"Không khởi tạo được Gemini: {e}"
-
-
-def score_spam_with_gemini(content_200: str) -> tuple[int | None, str]:
-    model, err = _get_gemini_model()
-    if err:
-        return None, err
-    preview = (content_200 or "").strip()[:200]
-    if not preview:
-        return 1, "Nội dung trống hoặc quá ngắn."
-
-    prompt = (
-        "Bạn là bộ lọc email rác. Chỉ trả về JSON hợp lệ không giải thích thêm. "
-        "Schema: {\"score\": <int 1-10>, \"reason\": <string tiếng Việt ngắn>}\n"
-        "Ý nghĩa: 1 là rất sạch, 10 là rất rác/phishing.\n"
-        f"Nội dung email (200 ký tự đầu): {preview}"
-    )
-
-    try:
-        resp = model.generate_content(prompt)
-        text = (getattr(resp, "text", None) or "").strip()
-        data = _extract_json_object(text) or {}
-        score = data.get("score")
-        reason = (data.get("reason") or "").strip()
-
-        if not isinstance(score, int):
-            score_match = re.search(r"\b(10|[1-9])\b", text)
-            score = int(score_match.group(1)) if score_match else None
-        if score is None:
-            return None, "Gemini không trả về score hợp lệ."
-
-        score = max(1, min(10, int(score)))
-        if not reason:
-            reason = "Gemini không cung cấp lý do chi tiết."
-        return score, reason
-    except Exception as e:
-        return None, f"Lỗi Gemini: {e}"
 
 
 def create_app() -> Flask:
@@ -339,7 +267,12 @@ def create_app() -> Flask:
         permanent = bool(data.get("permanent"))
         try:
             service = get_gmail_service()
-            r = apply_action(service, [m for m in ids if isinstance(m, str)], permanent)
+            r = apply_action(
+                service,
+                [m for m in ids if isinstance(m, str)],
+                permanent,
+                log_each=False,
+            )
             return jsonify(
                 {
                     "ok": True,
@@ -354,24 +287,36 @@ def create_app() -> Flask:
     return app
 
 
-def run_web_server(port: int = 8754) -> None:
+def run_web_server(port: int | None = None) -> None:
+    port = port if port is not None else int(os.environ.get("PORT", "8754"))
+    host = os.environ.get("FLASK_HOST", "127.0.0.1")
+    disable_browser = os.environ.get("DISABLE_BROWSER_OPEN", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
     app = create_app()
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}/"
 
-    def _open() -> None:
-        import time
+    if not disable_browser:
 
-        time.sleep(0.6)
-        print(f"Mở trình duyệt: {url}", flush=True)
-        open_chrome(url)
+        def _open() -> None:
+            import time
 
-    threading.Thread(target=_open, daemon=True).start()
+            time.sleep(0.6)
+            print(f"Mở trình duyệt: {url}", flush=True)
+            open_chrome(url)
+
+        threading.Thread(target=_open, daemon=True).start()
+
     print(
-        f"Gmail Cleaner Web: {url}\nNhấn Ctrl+C để dừng server.",
+        f"Gmail Cleaner Web: http://{host}:{port}/\nNhấn Ctrl+C để dừng server.",
         flush=True,
     )
     try:
-        app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
+        app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
     except OSError as e:
         print(f"Không khởi động được cổng {port}: {e}", file=sys.stderr)
         sys.exit(1)

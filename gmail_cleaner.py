@@ -6,189 +6,31 @@ Gmail cleaner: tìm thư spam / noreply / promotions, liệt kê để xác nh�
 from __future__ import annotations
 
 import argparse
-import base64
-import os
-import re
+import logging
 import sys
 import threading
-from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-# Đọc/sửa thư (liệt kê, thùng rác, xóa vĩnh viễn)
-SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
-
-# Truy vấn Gmail: thư trong Spam HOẶC người gửi chứa noreply / promotions
-DEFAULT_QUERY = "in:spam OR from:noreply OR from:promotions"
-
-CREDENTIALS_FILE = "credentials.json"
-TOKEN_FILE = "token.json"
-
-
-def build_search_query(base_query: str, url_filter: str | None) -> str:
-    """
-    Ghép truy vấn Gmail: nếu có url_filter, thêm điều kiện AND để tìm thư có chứa chuỗi URL
-    (Gmail tìm trong nội dung/thư khi dùng cụm trong ngoặc kép).
-    """
-    b = (base_query or "").strip() or DEFAULT_QUERY
-    u = (url_filter or "").strip()
-    if not u:
-        return b
-    u_safe = u.replace('"', " ").strip()
-    if not u_safe:
-        return b
-    return f'({b}) AND "{u_safe}"'
-
-
-def get_credentials() -> Credentials:
-    creds: Credentials | None = None
-    if os.path.exists(TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            if not os.path.exists(CREDENTIALS_FILE):
-                print(
-                    f"Không tìm thấy {CREDENTIALS_FILE}. "
-                    "Tải file OAuth từ Google Cloud Console và đặt cùng thư mục với script.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
-    return creds
-
-
-def header_value(headers: list[dict[str, str]], name: str) -> str:
-    for h in headers:
-        if h.get("name", "").lower() == name.lower():
-            return h.get("value", "") or ""
-    return ""
-
-
-def _decode_body_data(data: str) -> str:
-    if not data:
-        return ""
-    try:
-        padded = data + "=" * (-len(data) % 4)
-        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore")
-    except Exception:
-        return ""
-
-
-def _extract_text_from_payload(payload: dict[str, Any]) -> str:
-    if not payload:
-        return ""
-    mime = (payload.get("mimeType") or "").lower()
-    body_data = _decode_body_data((payload.get("body") or {}).get("data") or "")
-
-    if mime.startswith("text/plain") and body_data.strip():
-        return body_data
-
-    parts = payload.get("parts") or []
-    chunks: list[str] = []
-    for part in parts:
-        txt = _extract_text_from_payload(part)
-        if txt:
-            chunks.append(txt)
-
-    if chunks:
-        return "\n".join(chunks)
-
-    if mime.startswith("text/html") and body_data:
-        no_tag = re.sub(r"<[^>]+>", " ", body_data)
-        return re.sub(r"\s+", " ", no_tag).strip()
-
-    return body_data
-
-
-def _clean_preview_text(text: str, max_len: int = 200) -> str:
-    one_line = re.sub(r"\s+", " ", (text or "")).strip()
-    return one_line[:max_len]
-
-
-def list_matching_messages(
-    service: Any,
-    query: str,
-    max_results: int | None,
-    progress: Callable[[int, int | None, str], None] | None = None,
-) -> list[dict[str, Any]]:
-    """Trả về danh sách {id, subject, from, snippet, internalDate}.
-
-    progress(current, total, message): gọi khi tiến độ thay đổi (total = max_results hoặc None).
-    """
-    out: list[dict[str, Any]] = []
-    if progress:
-        progress(0, max_results, "Đang tìm thư khớp truy vấn…")
-    page_token: str | None = None
-    while True:
-        req: dict[str, Any] = {
-            "userId": "me",
-            "q": query,
-            "includeSpamTrash": True,
-            "maxResults": 500 if max_results is None else min(500, max_results - len(out)),
-        }
-        if page_token:
-            req["pageToken"] = page_token
-        resp = service.users().messages().list(**req).execute()
-        for m in resp.get("messages", []):
-            mid = m["id"]
-            try:
-                msg = (
-                    service.users()
-                    .messages()
-                    .get(
-                        userId="me",
-                        id=mid,
-                        format="full",
-                    )
-                    .execute()
-                )
-            except HttpError as e:
-                # Thư có thể đã bị xóa/di chuyển giữa lúc list và get (404).
-                if e.resp is not None and e.resp.status == 404:
-                    continue
-                raise
-            payload = msg.get("payload", {})
-            hlist = payload.get("headers", [])
-            raw_text = _extract_text_from_payload(payload)
-            preview_200 = _clean_preview_text(raw_text, max_len=200)
-            if not preview_200:
-                preview_200 = _clean_preview_text(msg.get("snippet") or "", max_len=200)
-            out.append(
-                {
-                    "id": mid,
-                    "subject": header_value(hlist, "Subject") or "(Không tiêu đề)",
-                    "from": header_value(hlist, "From") or "(Không rõ)",
-                    "snippet": (msg.get("snippet") or "").replace("\n", " "),
-                    "content_preview": preview_200,
-                    "internalDate": msg.get("internalDate") or "",
-                }
-            )
-            if progress:
-                progress(
-                    len(out),
-                    max_results,
-                    f"Đang tải chi tiết thư… ({len(out)}"
-                    + (f"/{max_results}" if max_results is not None else "")
-                    + ")",
-                )
-            if max_results is not None and len(out) >= max_results:
-                return out
-        page_token = resp.get("nextPageToken")
-        if not page_token:
-            break
-        if max_results is not None and len(out) >= max_results:
-            break
-    return out
+from mail_control import (
+    DEFAULT_QUERY,
+    apply_action,
+    build_search_query,
+    get_credentials,
+    list_matching_messages,
+    parse_selection,
+)
+# Tương thích import cũ
+__all__ = [
+    "DEFAULT_QUERY",
+    "ApplyActionResult",
+    "apply_action",
+    "build_search_query",
+    "get_credentials",
+    "list_matching_messages",
+]
 
 
 def print_messages(rows: list[dict[str, Any]]) -> None:
@@ -205,86 +47,8 @@ def print_messages(rows: list[dict[str, Any]]) -> None:
         print()
 
 
-def parse_selection(s: str, n: int) -> list[int] | None:
-    s = s.strip().lower()
-    if s in ("q", "quit", "exit"):
-        return None
-    if s in ("all", "a", "*"):
-        return list(range(n))
-    indices: list[int] = []
-    for part in s.replace(" ", "").split(","):
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            try:
-                start, end = int(a), int(b)
-            except ValueError:
-                print("Số không hợp lệ.")
-                return []
-            for j in range(start, end + 1):
-                if 1 <= j <= n:
-                    indices.append(j - 1)
-        else:
-            try:
-                j = int(part)
-            except ValueError:
-                print("Số không hợp lệ.")
-                return []
-            if 1 <= j <= n:
-                indices.append(j - 1)
-    # unique, preserve order
-    seen: set[int] = set()
-    uniq: list[int] = []
-    for i in indices:
-        if i not in seen:
-            seen.add(i)
-            uniq.append(i)
-    return uniq
-
-
-@dataclass(frozen=True)
-class ApplyActionResult:
-    """Kết quả xử lý từng thư (trash / xóa vĩnh viễn)."""
-
-    success: int
-    failed: int
-    errors: list[str]
-
-
-def apply_action(
-    service: Any,
-    message_ids: list[str],
-    permanent: bool,
-    progress: Callable[[int, int, str], None] | None = None,
-) -> ApplyActionResult:
-    total = len(message_ids)
-    errors: list[str] = []
-    success = 0
-    for i, mid in enumerate(message_ids):
-        if progress:
-            progress(
-                i + 1,
-                total,
-                ("Xóa vĩnh viễn" if permanent else "Chuyển thùng rác")
-                + f" — {i + 1}/{total}",
-            )
-        try:
-            if permanent:
-                service.users().messages().delete(userId="me", id=mid).execute()
-                print(f"Đã xóa vĩnh viễn: {mid}")
-            else:
-                service.users().messages().trash(userId="me", id=mid).execute()
-                print(f"Đã chuyển vào thùng rác: {mid}")
-            success += 1
-        except HttpError as e:
-            line = f"{mid}: {e}"
-            errors.append(line)
-            print(line, file=sys.stderr)
-    return ApplyActionResult(success=success, failed=total - success, errors=errors)
-
-
 def run_cli(args: argparse.Namespace) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
     creds = get_credentials()
     service = build("gmail", "v1", credentials=creds, cache_discovery=False)
 
@@ -339,6 +103,8 @@ def run_cli(args: argparse.Namespace) -> None:
 def run_gui() -> None:
     import tkinter as tk
     from tkinter import messagebox, ttk
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 
     print(
         "Đang mở giao diện… Nếu không thấy cửa sổ, hãy thu nhỏ terminal hoặc dùng Mission Control.",
@@ -515,8 +281,6 @@ def run_gui() -> None:
 
         btn_apply.config(state="disabled")
         set_status("Đang xử lý…")
-
-        n_done = len(ids)
 
         def worker() -> None:
             try:

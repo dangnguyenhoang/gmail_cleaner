@@ -1,0 +1,14 @@
+services:
+  mail-control:
+    build: .
+    ports:
+      - "${PORT:-8754}:8754"
+    environment:
+      FLASK_HOST: "0.0.0.0"
+      PORT: "8754"
+      DISABLE_BROWSER_OPEN: "1"
+      MAIL_CONTROL_DATA_DIR: /data
+    # Bổ sung GEMINI_API_KEY: tạo file .env cùng thư mục hoặc: docker compose run -e GEMINI_API_KEY=...
+    volumes:
+      # Đặt credentials.json (OAuth client) và token.json (đã đăng nhập) vào ./data
+      - ./data:/data
